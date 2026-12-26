@@ -49,3 +49,12 @@ releases:
           - name: treetracker-field-data
             newName: greenstand/treetracker-field-data
             newTag: "1.14.1"
+
+  - name: treetracker-admin-api
+    namespace: admin-api
+    chart: ./wrap/treetracker-admin-api
+    values:
+      - images:
+          - name: treetracker-admin-api
+            newName: greenstand/treetracker-admin-api
+            newTag: "2.26.3"
