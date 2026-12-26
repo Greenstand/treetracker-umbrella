@@ -58,3 +58,8 @@ releases:
           - name: treetracker-admin-api
             newName: greenstand/treetracker-admin-api
             newTag: "2.26.3"
+
+  - name: treetracker-admin-client
+    namespace: admin-client
+    # no public image exists: uses treetracker-admin-client:local, built on the PC
+    chart: ./wrap/treetracker-admin-client
