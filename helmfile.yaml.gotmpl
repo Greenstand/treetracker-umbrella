@@ -40,3 +40,12 @@ releases:
           - name: bulk-pack-processor
             newName: greenstand/bulk-pack-processor
             newTag: "1.2.14"
+
+  - name: treetracker-field-data
+    namespace: field-data-api
+    chart: ./wrap/treetracker-field-data
+    values:
+      - images:
+          - name: treetracker-field-data
+            newName: greenstand/treetracker-field-data
+            newTag: "1.14.1"
