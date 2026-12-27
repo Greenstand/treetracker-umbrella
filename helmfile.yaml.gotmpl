@@ -2,6 +2,9 @@ environments:
   local:
     values:
       - versions/dev.yaml
+  local-prod:
+    values:
+      - versions/prod.yaml
 ---
 helmDefaults:
   kubeContext: k3d-greenstand
