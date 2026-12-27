@@ -84,6 +84,15 @@ npm_migrate() {   # $1 = db-migrate project dir with npm "migrate:up"
     && npm run migrate:up >/dev/null ) || die "migrate failed in $1"
 }
 
+ensure_db_json() {   # $1 = path, $2 = optional schema
+  [ -f "$1" ] && return 0
+  local schema=""; [ -n "${2:-}" ] && schema=",\"schema\":\"$2\""
+  cat > "$1" <<EOF
+{"local":{"driver":"pg","host":"127.0.0.1","port":5432,"database":"treetracker","user":"postgres","password":"postgres"$schema}}
+EOF
+  info "generated $1"
+}
+
 # ── Steps ─────────────────────────────────────────────────────────────────
 step_preflight() {   # CHECK only — never install/fix (that's prepare.sh)
   command -v docker >/dev/null 2>&1 || die "docker missing — run ./k3s/prepare.sh"
@@ -92,6 +101,7 @@ step_preflight() {   # CHECK only — never install/fix (that's prepare.sh)
   command -v node >/dev/null 2>&1 || die "node missing — run ./k3s/prepare.sh"
   command -v psql >/dev/null 2>&1 || die "psql missing — run ./k3s/prepare.sh"
   [ "$ENV" = local ] && { command -v k3d >/dev/null 2>&1 || die "k3d missing — run ./k3s/prepare.sh"; }
+  for t in helm helmfile kustomize; do command -v "$t" >/dev/null 2>&1 || die "$t missing"; done
   return 0
 }
 
@@ -104,7 +114,7 @@ step_cluster() {
     k3d cluster start "$CLUSTER" >/dev/null 2>&1 || true
   else
     k3d cluster create "$CLUSTER" --k3s-arg "--disable=traefik@server:*" \
-      -p "8088:80@loadbalancer" -p "8443:443@loadbalancer" --agents 0
+      -p "8088:30080@loadbalancer" -p "8443:30443@loadbalancer" --agents 0   # gateway node ports, see helmfile.yaml.gotmpl
   fi
   kubectl config use-context "$CONTEXT" >/dev/null
   [ "$(kubectl config current-context)" = "$CONTEXT" ] || die "context is not $CONTEXT"
@@ -146,6 +156,9 @@ step_postgres() {
 step_migrate() {
   log "db-migrate (treetracker, data_pipeline, field_data, treetracker-api)"
   start_pf
+  # git-ignored local DB config of the two service repos (field-data: schema field_data)
+  ensure_db_json "$ROOT/treetracker-field-data/database/database.json" field_data
+  ensure_db_json "$ROOT/treetracker-api/database.json"
   local DBM="$NEXTGEN/treetracker/node_modules/.bin/db-migrate"
   npm_migrate "$NEXTGEN/treetracker"       # public schema (+ field_data/data_pipeline/keycloak schemas)
   npm_migrate "$NEXTGEN/data_pipeline"     # bulk_tree_upload
@@ -271,6 +284,19 @@ step_admin_client() {
   [ "$ENV" = local ] && check_gateway
 }
 
+step_admin_client_image() {   # the only service without a public image
+  log "treetracker-admin-client image"
+  docker build -t treetracker-admin-client:local -f "$ADMIN_CLIENT/deployment/local/Dockerfile" "$ADMIN_CLIENT" \
+    >/tmp/up-adminclient-build.log 2>&1 || die "admin-client image build failed (see /tmp/up-adminclient-build.log)"
+  load_image "treetracker-admin-client:local"
+}
+
+step_helmfile() {   # $1 = tier label in helmfile.yaml.gotmpl: platform | service
+  [ "$ENV" = local ] || die "helmfile deploys to the local cluster only (ENV=$ENV)"
+  log "helmfile: $1 releases"
+  ( cd "$ROOT" && helmfile -e local apply -l "tier=$1" --skip-diff-on-install ) || die "helmfile apply failed (tier=$1)"
+}
+
 # The gateway (Emissary via the k3d loadbalancer) is the single entry: http://localhost:8088.
 # No port-forward — routing is by the shipped Mappings (/api/admin/, /images/, …) + admin-client `/`.
 GATEWAY_URL="${GATEWAY_URL:-http://localhost:8088}"
@@ -314,10 +340,12 @@ SQL
 }
 
 run_all() {
-  step_cluster; step_infra_images; step_postgres; step_migrate; step_rabbitmq
-  step_gateway   # BEFORE service overlays — they ship Ambassador Mappings (need the CRDs)
-  step_field_data; step_treetracker_api; step_transformer_v2; step_processor; step_consumer
-  step_admin; step_images_api; step_admin_client
+  step_cluster
+  step_helmfile platform           # gateway, PostgreSQL, RabbitMQ
+  step_migrate; seed_admin_user    # on the host, between the database and the services
+  step_admin_client_image
+  step_helmfile service            # the 7 services, versions from versions/dev.yaml
+  if [ "$ENV" = local ]; then check_gateway; fi
   log "done — full capture→verify backend up on $CONTEXT (gateway: $GATEWAY_URL)"
 }
 
@@ -325,6 +353,8 @@ trap stop_pf EXIT
 step_preflight
 case "${1:-all}" in
   all) run_all ;;
-  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client) "step_${1}" ;;
-  *)   die "unknown step '${1}'. steps: cluster infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client (or 'all')" ;;
+  platform) step_helmfile platform ;;
+  services) step_helmfile service ;;
+  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client|admin_client_image) "step_${1}" ;;
+  *)   die "unknown step '${1}'. steps: cluster platform services admin_client_image infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client (or 'all')" ;;
 esac
