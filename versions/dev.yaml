@@ -1,0 +1,8 @@
+# versions running on dev on 2026-12-27
+services:
+  images-api: { version: 1.0.7 }
+  treetracker-api: { version: 1.34.1 }
+  bulk-pack-transformer-v2: { version: 1.3.16 }
+  bulk-pack-processor: { version: 1.2.14 }
+  treetracker-field-data: { version: 1.15.0 }
+  treetracker-admin-api: { version: 2.26.3 }
