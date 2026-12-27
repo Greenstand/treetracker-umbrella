@@ -32,6 +32,7 @@ data:
     -- common extensions used by the treetracker schema
     CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
     CREATE EXTENSION IF NOT EXISTS postgis;
+    CREATE DATABASE data_pipeline;
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
