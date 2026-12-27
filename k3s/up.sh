@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./k3s/up.sh                 # all steps
-#   ./k3s/up.sh postgres        # one step (cluster|infra_images|postgres|migrate|rabbitmq|field_data|...)
+#   ./k3s/up.sh services        # one step (cluster|platform|migrate|admin_client_image|services|consumer)
 #
 set -euo pipefail
 
@@ -141,18 +141,6 @@ step_cluster() {
   k get nodes 2>/dev/null | grep -q ' Ready' || die "cluster API/node never became ready"
 }
 
-step_infra_images() { log "infra images"; ensure_image "postgis/postgis:15-3.4"; ensure_image "rabbitmq:3.13-management"; }
-
-step_postgres() {
-  log "postgres"
-  k apply -f "$K3S_DIR/postgres.yaml" >/dev/null
-  k -n data rollout status deploy/postgres --timeout=180s
-  wait_pg_ready
-  psql_admin -d postgres -tAc "select 1 from pg_database where datname='data_pipeline'" | grep -q 1 \
-    || psql_admin -d postgres -c "CREATE DATABASE data_pipeline;" >/dev/null
-  info "databases: treetracker, data_pipeline"
-}
-
 step_migrate() {
   log "db-migrate (treetracker, data_pipeline, field_data, treetracker-api)"
   start_pf
@@ -176,69 +164,6 @@ SQL
   info "public.trees + field_data.* + data_pipeline.bulk_tree_upload + treetracker.grower_account/capture/tree ready"
 }
 
-step_rabbitmq() { log "rabbitmq"; k apply -f "$K3S_DIR/rabbitmq.yaml" >/dev/null; k -n rabbitmq rollout status deploy/rabbitmq --timeout=180s; }
-
-# Emissary-ingress (OSS Ambassador) — the API gateway. Must run BEFORE the service overlays,
-# which ship getambassador.io/v2 Mappings (need the CRDs). 3.x serves v2 via its conversion webhook.
-EMISSARY_VER="${EMISSARY_VER:-3.12.2}"
-EMISSARY_CHART_VER="${EMISSARY_CHART_VER:-8.12.2}"
-step_gateway() {
-  log "emissary-ingress (API gateway → localhost:8088)"
-  k apply -f "https://app.getambassador.io/yaml/emissary/${EMISSARY_VER}/emissary-crds.yaml" >/dev/null 2>&1 \
-    || die "emissary CRD apply failed"
-  k wait --timeout=150s --for=condition=available deployment emissary-apiext -n emissary-system >/dev/null 2>&1 \
-    || die "emissary-apiext never ready"
-  helm --kube-context "$CONTEXT" repo add datawire https://app.getambassador.io >/dev/null 2>&1 || true
-  helm --kube-context "$CONTEXT" repo update datawire >/dev/null 2>&1 || true
-  helm --kube-context "$CONTEXT" upgrade --install emissary-ingress datawire/emissary-ingress \
-    --version "$EMISSARY_CHART_VER" -n emissary --create-namespace --wait --timeout 5m >/tmp/up-emissary.log 2>&1 \
-    || die "emissary helm install failed (see /tmp/up-emissary.log)"
-  k apply -f "$K3S_DIR/emissary.yaml" >/dev/null   # Listener + wildcard Host
-}
-
-step_field_data() {
-  log "treetracker-field-data"
-  docker build -t treetracker-field-data:local "$ROOT/treetracker-field-data" >/tmp/up-fielddata-build.log 2>&1 \
-    || die "field-data image build failed (see /tmp/up-fielddata-build.log)"
-  load_image "treetracker-field-data:local"
-  k apply -k "$ROOT/treetracker-field-data/deployment/overlays/local" >/dev/null
-  k -n field-data-api rollout status deploy/treetracker-field-data --timeout=180s
-}
-
-step_treetracker_api() {
-  log "treetracker-api (grower_accounts)"
-  docker build -t treetracker-api:local "$ROOT/treetracker-api" >/tmp/up-tta-build.log 2>&1 \
-    || die "treetracker-api image build failed (see /tmp/up-tta-build.log)"
-  load_image "treetracker-api:local"
-  k apply -k "$ROOT/treetracker-api/deployment/overlays/local" >/dev/null
-  k -n treetracker-api rollout status deploy/treetracker-api --timeout=180s
-}
-
-step_images_api() {
-  log "images-api (resize/proxy behind admin-client /images)"
-  docker build -t images-api:local "$ROOT/images-api" >/tmp/up-imgapi-build.log 2>&1 \
-    || die "images-api image build failed (see /tmp/up-imgapi-build.log)"
-  load_image "images-api:local"
-  k apply -k "$ROOT/images-api/deployment/overlays/local" >/dev/null
-  k -n images-api rollout status deploy/images-api --timeout=180s
-}
-
-step_transformer_v2() {
-  log "bulk-pack-transformer-v2"
-  docker build -t bulk-pack-transformer-v2:local "$ROOT/bulk-pack-transformer-v2" >/tmp/up-btv2-build.log 2>&1 \
-    || die "transformer-v2 image build failed (see /tmp/up-btv2-build.log)"
-  load_image "bulk-pack-transformer-v2:local"
-  k apply -k "$ROOT/bulk-pack-transformer-v2/deployment/overlays/local" >/dev/null
-  k -n bulk-pack-services rollout status deploy/bulk-pack-transformer-v2 --timeout=180s
-}
-step_processor() {
-  log "bulk-pack-processor (CronJob)"
-  docker build -t bulk-pack-processor:local "$ROOT/bulk-pack-processor" >/tmp/up-bpp-build.log 2>&1 \
-    || die "processor image build failed (see /tmp/up-bpp-build.log)"
-  load_image "bulk-pack-processor:local"
-  k apply -k "$ROOT/bulk-pack-processor/deployment/overlays/local" >/dev/null
-  info "cronjob scheduled (*/5); trigger now: kubectl -n bulk-pack-services create job bpp-now --from=cronjob/bulk-pack-processor"
-}
 step_consumer() {
   log "bulk-pack-consumer (SQS → data_pipeline.bulk_tree_upload)"
   docker build -t bulk-pack-consumer:local "$ROOT/bulk-pack-consumer" >/tmp/up-bpc-build.log 2>&1 \
@@ -264,25 +189,6 @@ step_consumer() {
   k -n bulk-pack-services rollout status deploy/bulk-pack-consumer --timeout=180s
 }
 step_keycloak()       { info "SKIPPED: admin stack uses the legacy user system — no Keycloak needed"; }
-step_admin() {
-  log "treetracker-admin-api"
-  docker build -t treetracker-admin-api:local "$ROOT/treetracker-admin-api" >/tmp/up-adminapi-build.log 2>&1 \
-    || die "admin-api image build failed (see /tmp/up-adminapi-build.log)"
-  load_image "treetracker-admin-api:local"
-  k apply -k "$ROOT/treetracker-admin-api/deployment/overlays/local" >/dev/null
-  k -n admin-api rollout status deploy/treetracker-admin-api --timeout=180s
-  seed_admin_user
-}
-
-step_admin_client() {
-  log "treetracker-admin-client (static SPA → served behind Ambassador)"
-  docker build -t treetracker-admin-client:local -f "$ADMIN_CLIENT/deployment/local/Dockerfile" "$ADMIN_CLIENT" \
-    >/tmp/up-adminclient-build.log 2>&1 || die "admin-client image build failed (see /tmp/up-adminclient-build.log)"
-  load_image "treetracker-admin-client:local"
-  k apply -f "$ADMIN_CLIENT/deployment/local/k8s.yaml" >/dev/null   # Deployment + Service + `/` Mapping
-  k -n admin-client rollout status deploy/treetracker-admin-client --timeout=180s
-  [ "$ENV" = local ] && check_gateway
-}
 
 step_admin_client_image() {   # the only service without a public image
   log "treetracker-admin-client image"
@@ -355,6 +261,6 @@ case "${1:-all}" in
   all) run_all ;;
   platform) step_helmfile platform ;;
   services) step_helmfile service ;;
-  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client|admin_client_image) "step_${1}" ;;
-  *)   die "unknown step '${1}'. steps: cluster platform services admin_client_image infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client (or 'all')" ;;
+  cluster|migrate|consumer|keycloak|admin_client_image) "step_${1}" ;;
+  *)   die "unknown step '${1}'. steps: cluster platform migrate admin_client_image services consumer keycloak (or 'all')" ;;
 esac
