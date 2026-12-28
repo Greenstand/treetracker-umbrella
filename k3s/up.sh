@@ -6,7 +6,7 @@
 #
 # Env (same script for local dev and cloud CI e2e):
 #   ENV=local (default) — k3d on this machine; images via `k3d image import`
-#   ENV=ci               — existing kube-context (KUBE_CONTEXT); images pushed to $IMAGE_REGISTRY
+#   ENV=ci               — existing kube-context (KUBE_CONTEXT); stops at the Helmfile step for now
 #
 # Usage:
 #   ./k3s/up.sh                 # all steps
