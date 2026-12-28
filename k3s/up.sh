@@ -84,15 +84,6 @@ npm_migrate() {   # $1 = db-migrate project dir with npm "migrate:up"
     && npm run migrate:up >/dev/null ) || die "migrate failed in $1"
 }
 
-ensure_db_json() {   # $1 = path, $2 = optional schema
-  [ -f "$1" ] && return 0
-  local schema=""; [ -n "${2:-}" ] && schema=",\"schema\":\"$2\""
-  cat > "$1" <<EOF
-{"local":{"driver":"pg","host":"127.0.0.1","port":5432,"database":"treetracker","user":"postgres","password":"postgres"$schema}}
-EOF
-  info "generated $1"
-}
-
 # ── Steps ─────────────────────────────────────────────────────────────────
 step_preflight() {   # CHECK only — never install/fix (that's prepare.sh)
   command -v docker >/dev/null 2>&1 || die "docker missing — run ./k3s/prepare.sh"
@@ -142,26 +133,18 @@ step_cluster() {
 }
 
 step_migrate() {
-  log "db-migrate (treetracker, data_pipeline, field_data, treetracker-api)"
+  log "db-migrate (treetracker, data_pipeline)"
   start_pf
-  # git-ignored local DB config of the two service repos (field-data: schema field_data)
-  ensure_db_json "$ROOT/treetracker-field-data/database/database.json" field_data
-  ensure_db_json "$ROOT/treetracker-api/database.json"
-  local DBM="$NEXTGEN/treetracker/node_modules/.bin/db-migrate"
   npm_migrate "$NEXTGEN/treetracker"       # public schema (+ field_data/data_pipeline/keycloak schemas)
   npm_migrate "$NEXTGEN/data_pipeline"     # bulk_tree_upload
-  ( cd "$ROOT/treetracker-field-data/database" && "$DBM" up -e local >/dev/null ) \
-    || die "field_data migrate failed"
   # treetracker-api owns grower_account/capture/tree/... in a `treetracker` schema.
   # DB default search_path=treetracker,public so uuid_generate_v4/PostGIS stay reachable.
   PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d treetracker -v ON_ERROR_STOP=1 >/dev/null <<'SQL' || die "treetracker schema setup failed"
 CREATE SCHEMA IF NOT EXISTS treetracker;
 ALTER DATABASE treetracker SET search_path TO treetracker, public;
 SQL
-  ( cd "$ROOT/treetracker-api" && "$DBM" up -e local --migrations-dir database/migrations/ >/dev/null ) \
-    || die "treetracker-api migrate failed"
   stop_pf
-  info "public.trees + field_data.* + data_pipeline.bulk_tree_upload + treetracker.grower_account/capture/tree ready"
+  info "public.trees + data_pipeline.bulk_tree_upload ready (field-data and treetracker-api migrate in their release)"
 }
 
 step_consumer() {

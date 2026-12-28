@@ -71,6 +71,9 @@ releases:
           - name: treetracker-api
             newName: greenstand/treetracker-api
             newTag: {{ (index .Values.services "treetracker-api").version | quote }}
+          # the migration Job
+          - name: greenstand/treetracker-api
+            newTag: {{ (index .Values.services "treetracker-api").version | quote }}
 
   - name: bulk-pack-transformer-v2
     namespace: bulk-pack-services
@@ -100,6 +103,9 @@ releases:
       - images:
           - name: treetracker-field-data
             newName: greenstand/treetracker-field-data
+            newTag: {{ (index .Values.services "treetracker-field-data").version | quote }}
+          # the migration Job
+          - name: greenstand/treetracker-field-data
             newTag: {{ (index .Values.services "treetracker-field-data").version | quote }}
 
   - name: treetracker-admin-api
