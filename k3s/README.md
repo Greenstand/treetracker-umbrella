@@ -74,7 +74,8 @@ helmfile -e local -l name=treetracker-admin-api \
 
 **Good to know.**
 - A cluster made by the older `up.sh` must be deleted once (`./k3s/down.sh`): its port mapping changed.
-- If a run stops, run `./k3s/up.sh` again: it continues.
+- If a run stops, run `./k3s/up.sh` again: it continues. A failed Job is started again too. The error
+  names the Job; its log says why: `kubectl -n <namespace> logs job/<name> --all-containers`.
 - `bulk-pack-consumer` is no longer in the default run (it needs the AWS profile). It is its own step,
   `./k3s/up.sh consumer`, not re-tested.
 
