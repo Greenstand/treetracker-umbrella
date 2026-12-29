@@ -2,5 +2,21 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../k3s/postgres.yaml
+  - setup-job.yaml
 components:
   - ../../components/drop-namespace
+configMapGenerator:
+  # a new migration of treetracker-database-nextgen needs its 2 files here and in setup-job.yaml
+  - name: database-setup
+    namespace: data
+    files:
+      - ../../treetracker-database-nextgen/treetracker/migrations/20260705000000-baseline-public-schema.js
+      - ../../treetracker-database-nextgen/treetracker/migrations/sqls/20260705000000-baseline-public-schema-up.sql
+      - ../../treetracker-database-nextgen/data_pipeline/migrations/20260710000000-baseline-data-pipeline-schema.js
+      - ../../treetracker-database-nextgen/data_pipeline/migrations/sqls/20260710000000-baseline-data-pipeline-schema-up.sql
+      - setup.sql
+secretGenerator:
+  - name: admin-login
+    namespace: data
+    envs:
+      - admin-login.env

@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./k3s/up.sh                 # all steps
-#   ./k3s/up.sh services        # one step (cluster|platform|migrate|admin_client_image|services|consumer)
+#   ./k3s/up.sh services        # one step (cluster|platform|admin_client_image|services|consumer)
 #
 set -euo pipefail
 
@@ -21,17 +21,13 @@ CONTEXT="${KUBE_CONTEXT:-k3d-$CLUSTER}"
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-}"          # ci: registry to push to; empty ⇒ k3d image import
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K3S_DIR="$ROOT/k3s"
-NEXTGEN="$ROOT/treetracker-database-nextgen"
 ADMIN_CLIENT="$ROOT/treetracker-admin-client"
 ADMIN_CLIENT_PORT="${ADMIN_CLIENT_PORT:-3001}"   # host port-forward → admin-client pod (ADMIN_URL for the e2e)
+. "$ROOT/wrap/postgres/admin-login.env"   # ADMIN_USER, ADMIN_PASSWORD: the test login that the postgres release creates
 
 export PATH="/opt/homebrew/bin:$PATH"
 export NO_PROXY="0.0.0.0,127.0.0.1,localhost,::1,.svc,.cluster.local"
 export no_proxy="$NO_PROXY"
-command -v psql >/dev/null 2>&1 || PATH="$(brew --prefix libpq 2>/dev/null)/bin:$PATH"
-if ! command -v node >/dev/null 2>&1; then
-  for d in "$HOME"/.nvm/versions/node/*/bin; do [ -x "$d/node" ] && PATH="$d:$PATH" && break; done
-fi
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
 c_grn=$'\033[32m'; c_red=$'\033[31m'; c_dim=$'\033[2m'; c_off=$'\033[0m'
@@ -69,28 +65,11 @@ wait_pg_ready() {
 }
 psql_admin() { k -n data exec -i "$(pg_pod)" -- psql -U postgres "$@"; }
 
-PF_PID=""
-start_pf() {
-  pkill -f "port-forward svc/postgres" 2>/dev/null || true; sleep 1
-  k -n data port-forward svc/postgres 5432:5432 >/tmp/up-pf.log 2>&1 & PF_PID=$!
-  local i; for i in $(seq 1 30); do
-    PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc 'select 1' >/dev/null 2>&1 && return 0; sleep 1
-  done; die "port-forward to postgres never came up"
-}
-stop_pf() { [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true; PF_PID=""; }
-
-npm_migrate() {   # $1 = db-migrate project dir with npm "migrate:up"
-  ( cd "$1" && { [ -d node_modules ] || npm install --no-audit --no-fund >/dev/null 2>&1; } \
-    && npm run migrate:up >/dev/null ) || die "migrate failed in $1"
-}
-
 # ── Steps ─────────────────────────────────────────────────────────────────
 step_preflight() {   # CHECK only — never install/fix (that's prepare.sh)
   command -v docker >/dev/null 2>&1 || die "docker missing — run ./k3s/prepare.sh"
   docker info >/dev/null 2>&1 || die "Docker not running — run ./k3s/prepare.sh"
   command -v kubectl >/dev/null 2>&1 || die "kubectl missing — run ./k3s/prepare.sh"
-  command -v node >/dev/null 2>&1 || die "node missing — run ./k3s/prepare.sh"
-  command -v psql >/dev/null 2>&1 || die "psql missing — run ./k3s/prepare.sh"
   [ "$ENV" = local ] && { command -v k3d >/dev/null 2>&1 || die "k3d missing — run ./k3s/prepare.sh"; }
   for t in helm helmfile kustomize; do command -v "$t" >/dev/null 2>&1 || die "$t missing"; done
   return 0
@@ -130,21 +109,6 @@ step_cluster() {
     sleep 2
   done
   k get nodes 2>/dev/null | grep -q ' Ready' || die "cluster API/node never became ready"
-}
-
-step_migrate() {
-  log "db-migrate (treetracker, data_pipeline)"
-  start_pf
-  npm_migrate "$NEXTGEN/treetracker"       # public schema (+ field_data/data_pipeline/keycloak schemas)
-  npm_migrate "$NEXTGEN/data_pipeline"     # bulk_tree_upload
-  # treetracker-api owns grower_account/capture/tree/... in a `treetracker` schema.
-  # DB default search_path=treetracker,public so uuid_generate_v4/PostGIS stay reachable.
-  PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d treetracker -v ON_ERROR_STOP=1 >/dev/null <<'SQL' || die "treetracker schema setup failed"
-CREATE SCHEMA IF NOT EXISTS treetracker;
-ALTER DATABASE treetracker SET search_path TO treetracker, public;
-SQL
-  stop_pf
-  info "public.trees + data_pipeline.bulk_tree_upload ready (field-data and treetracker-api migrate in their release)"
 }
 
 step_consumer() {
@@ -196,54 +160,29 @@ check_gateway() {
     [ "$code" = 200 ] && break; sleep 2
   done
   [ "$code" = 200 ] || die "gateway not serving admin-client at $GATEWAY_URL (code=$code)"
-  code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -X POST "$GATEWAY_URL/api/admin/auth/login" \
-    -H 'Content-Type: application/json' -d "{\"userName\":\"${ADMIN_USER:-test}\",\"password\":\"${ADMIN_PASSWORD:-ieVyaGqyMX}\"}" 2>/dev/null || true)
+  for i in $(seq 1 30); do   # treetracker-admin-api has no readiness probe: Helm sees it ready before it listens
+    code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -X POST "$GATEWAY_URL/api/admin/auth/login" \
+      -H 'Content-Type: application/json' -d "{\"userName\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASSWORD\"}" 2>/dev/null || true)
+    [ "$code" = 200 ] && break; sleep 2
+  done
   [ "$code" = 200 ] || die "gateway → admin-api login route not working ($GATEWAY_URL/api/admin/auth/login = $code)"
-  info "ADMIN_URL=$GATEWAY_URL  (login: ${ADMIN_USER:-test} / ${ADMIN_PASSWORD:-ieVyaGqyMX}) — via Ambassador"
-}
-
-# Seed the legacy admin_user for the /verify login (username/password + HMAC-SHA512(pw,salt)).
-seed_admin_user() {
-  local user="${ADMIN_USER:-test}" pass="${ADMIN_PASSWORD:-ieVyaGqyMX}" salt hash POD
-  salt=$(node -e "console.log(require('crypto').randomBytes(16).toString('hex'))")
-  hash=$(node -e "console.log(require('crypto').createHmac('sha512','$salt').update('$pass').digest('hex'))")
-  POD=$(k -n data get pod -l app=postgres -o jsonpath='{.items[0].metadata.name}')
-  k -n data exec -i "$POD" -- psql -U postgres -d treetracker >/dev/null <<SQL || die "admin user seed failed"
-BEGIN;
-DELETE FROM admin_user_role WHERE admin_user_id IN (SELECT id FROM admin_user WHERE user_name='$user');
-DELETE FROM admin_user WHERE user_name='$user';
-DELETE FROM admin_role WHERE role_name='Local Super';
-WITH r AS (
-  INSERT INTO admin_role (role_name,description,policy,active,created_at)
-  VALUES ('Local Super','local e2e super admin',
-    '{"policies":[{"name":"super_permission"},{"name":"list_tree"},{"name":"approve_tree"},{"name":"list_user"},{"name":"manager_user"}]}'::json,
-    true, now()) RETURNING id
-), u AS (
-  INSERT INTO admin_user (user_name,password_hash,salt,email,active,enabled,created_at)
-  VALUES ('$user','$hash','$salt','$user@greenstand.org', true, true, now()) RETURNING id
-)
-INSERT INTO admin_user_role (role_id, admin_user_id, active) SELECT r.id, u.id, true FROM r, u;
-COMMIT;
-SQL
-  info "seeded admin user '$user' (super role)"
+  info "ADMIN_URL=$GATEWAY_URL  (login: $ADMIN_USER / $ADMIN_PASSWORD) — via Ambassador"
 }
 
 run_all() {
   step_cluster
-  step_helmfile platform           # gateway, PostgreSQL, RabbitMQ
-  step_migrate; seed_admin_user    # on the host, between the database and the services
+  step_helmfile platform           # gateway, PostgreSQL with its tables and the test login, RabbitMQ
   step_admin_client_image
   step_helmfile service            # the 7 services, versions from versions/dev.yaml
   if [ "$ENV" = local ]; then check_gateway; fi
   log "done — full capture→verify backend up on $CONTEXT (gateway: $GATEWAY_URL)"
 }
 
-trap stop_pf EXIT
 step_preflight
 case "${1:-all}" in
   all) run_all ;;
   platform) step_helmfile platform ;;
   services) step_helmfile service ;;
-  cluster|migrate|consumer|keycloak|admin_client_image) "step_${1}" ;;
-  *)   die "unknown step '${1}'. steps: cluster platform migrate admin_client_image services consumer keycloak (or 'all')" ;;
+  cluster|consumer|keycloak|admin_client_image) "step_${1}" ;;
+  *)   die "unknown step '${1}'. steps: cluster platform admin_client_image services consumer keycloak (or 'all')" ;;
 esac

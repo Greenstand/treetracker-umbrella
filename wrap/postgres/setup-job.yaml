@@ -1,0 +1,67 @@
+# Helm hook of the postgres release: the baseline tables, then setup.sql.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: database-setup
+  namespace: data
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+        # the treetracker-api image is used only for its db-migrate
+        - name: baseline-treetracker
+          image: greenstand/treetracker-api
+          command: [node, node_modules/db-migrate/bin/db-migrate, up, --migrations-dir, /setup/treetracker, -t, nextgen_migrations]
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_PASSWORD } }
+            - name: DATABASE_URL
+              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/treetracker
+          volumeMounts:
+            - { name: setup, mountPath: /setup }
+        - name: baseline-data-pipeline
+          image: greenstand/treetracker-api
+          command: [node, node_modules/db-migrate/bin/db-migrate, up, --migrations-dir, /setup/data_pipeline, -t, nextgen_migrations]
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_PASSWORD } }
+            - name: DATABASE_URL
+              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/data_pipeline
+          volumeMounts:
+            - { name: setup, mountPath: /setup }
+      containers:
+        - name: setup-sql
+          image: postgis/postgis:15-3.4
+          command: [psql, -v, ON_ERROR_STOP=1, -v, admin_user=$(ADMIN_USER), -v, admin_password=$(ADMIN_PASSWORD), -f, /setup/setup.sql]
+          env:
+            - { name: PGHOST, value: postgres }
+            - { name: PGDATABASE, value: treetracker }
+            - name: PGUSER
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_USER } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: POSTGRES_PASSWORD } }
+            - name: ADMIN_USER
+              valueFrom: { secretKeyRef: { name: admin-login, key: ADMIN_USER } }
+            - name: ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: admin-login, key: ADMIN_PASSWORD } }
+          volumeMounts:
+            - { name: setup, mountPath: /setup }
+      volumes:
+        - name: setup
+          configMap:
+            name: database-setup
+            items:
+              - { key: 20260705000000-baseline-public-schema.js, path: treetracker/20260705000000-baseline-public-schema.js }
+              - { key: 20260705000000-baseline-public-schema-up.sql, path: treetracker/sqls/20260705000000-baseline-public-schema-up.sql }
+              - { key: 20260710000000-baseline-data-pipeline-schema.js, path: data_pipeline/20260710000000-baseline-data-pipeline-schema.js }
+              - { key: 20260710000000-baseline-data-pipeline-schema-up.sql, path: data_pipeline/sqls/20260710000000-baseline-data-pipeline-schema-up.sql }
+              - { key: setup.sql, path: setup.sql }

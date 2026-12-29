@@ -45,6 +45,11 @@ releases:
     namespace: data
     chart: ./wrap/postgres
     labels: { tier: platform }
+    values:
+      - images:
+          # db-migrate for the setup Job
+          - name: greenstand/treetracker-api
+            newTag: {{ (index .Values.services "treetracker-api").version | quote }}
 
   - name: rabbitmq
     namespace: rabbitmq
