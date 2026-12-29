@@ -16,8 +16,8 @@ clusters.
 ```
 `prepare.sh` = your-machine-specific bootstrap (Homebrew installs, ClashX/Docker proxy). `up.sh` = pure
 stack setup: it creates the cluster and deploys the rest with Helmfile (see below).
-Local only for now: with `ENV=ci` the run stops at the Helmfile step. Not on a Mac: install the tools
-yourself and get the 7 sub-repos first (see below).
+Local only for now: with `ENV=ci` the run stops at the Helmfile step. On Linux or WSL (`prepare.sh` is
+for macOS): install the tools yourself and get the 7 sub-repos first (see below).
 
 > ⚠️ **Context safety:** the kube context often reverts to the real dev cluster
 > `do-sfo2-dev-k8s-treetracker` across sessions. Before ANY `kubectl`/`apply`/`exec`, run
