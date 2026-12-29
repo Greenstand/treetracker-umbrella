@@ -9,13 +9,13 @@ clusters.
 ```bash
 ./k3s/prepare.sh     # ONCE per machine (macOS-specific): install tools (k3d/helm/awscli/libpq).
 ./k3s/up.sh          # portable, idempotent: bring up the whole stack. Re-run to repair/continue.
-                     #   single step: ./k3s/up.sh cluster | platform | migrate | services | ...
+                     #   single step: ./k3s/up.sh cluster | platform | services | ...
 ./k3s/down.sh        # tear down: delete the k3d cluster (all pods + data).
                      #   ./k3s/down.sh --namespaces   (keep cluster, drop stack namespaces)
                      #   ./k3s/down.sh --images        (also remove built/pulled images)
 ```
 `prepare.sh` = your-machine-specific bootstrap (Homebrew installs, ClashX/Docker proxy). `up.sh` = pure
-stack setup: it creates the cluster and the tables, and deploys the rest with Helmfile (see below).
+stack setup: it creates the cluster and deploys the rest with Helmfile (see below).
 Local only for now: with `ENV=ci` the run stops at the Helmfile step. Not on a Mac: install the tools
 yourself and get the 7 sub-repos first (see below).
 
@@ -33,9 +33,18 @@ the platform (gateway, PostgreSQL, RabbitMQ), then, once the tables exist, 7 for
 gateway comes from its public chart. The 11 others reuse the existing yaml through a small file in
 `wrap/`.
 
-**Tools.** `helmfile`, `kustomize` and the Helm plugin `helm-diff`, on top of section 0 (`prepare.sh`
-does not install them). Tested on WSL with helmfile 1.9.0, helm 4.3.3, helm-diff 3.15.16 and
-kustomize 5.8.3. Not tested on Mac.
+**Tables and test login.** Helm creates them with hook Jobs in the cluster:
+- `database-setup`, after PostgreSQL: the baseline of `treetracker-database-nextgen`, then
+  `wrap/postgres/setup.sql` (schema `treetracker`, test login of the admin panel).
+- `database-migration-job`, after the deploy of treetracker-api and of treetracker-field-data: the
+  service's own migrations.
+
+The test login is in `wrap/postgres/admin-login.env`; `up.sh` prints it at the end.
+
+**Tools.** `up.sh` needs docker, kubectl, k3d and helm, plus `helmfile`, `kustomize` and the Helm
+plugin `helm-diff` (`prepare.sh` does not install these three). No Node and no psql on the PC.
+Tested on WSL with helmfile 1.9.0, helm 4.3.3, helm-diff 3.15.16 and kustomize 5.8.3. Not tested on
+Mac.
 
 **Sub-repos.** The stack needs 7 of them, at the commits this repo points to:
 ```bash
@@ -71,7 +80,7 @@ helmfile -e local -l name=treetracker-admin-api \
 
 ---
 
-> Sections 0 to 7 are the original manual runbook. `up.sh` now does sections 3, 6 and 7 with Helmfile.
+> Sections 0 to 7 are the original manual runbook. `up.sh` now does sections 3 to 7 with Helmfile.
 
 ## 0. Toolchain (one-time)
 ```bash
@@ -204,9 +213,9 @@ Checks: `aws s3 ls s3://treetracker-local-batch-uploads/ --recursive` ·
 - **Async session → capture 409.** field-data creates sessions asynchronously, so a capture POSTed
   right after its session 409s ("session … yet to be created") and is left `processed=f`; the
   bulk-pack-processor cron is `* * * * *` locally so retries land within the e2e `/verify` poll window.
-- **treetracker-api uses a `treetracker` schema** (not public): the migrate step does
+- **treetracker-api uses a `treetracker` schema** (not public): `wrap/postgres/setup.sql` does
   `CREATE SCHEMA treetracker; ALTER DATABASE treetracker SET search_path TO treetracker, public;`
-  then runs its db-migrate migrations.
+  before the service's Job runs its db-migrate migrations.
 
 ## API gateway (Ambassador / Emissary-ingress)
 The browser reaches everything through **one origin — `http://localhost:8088`** (the k3d loadbalancer →
