@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  # a single file: helmfile allows it, plain "kustomize build" needs --load-restrictor LoadRestrictionsNone
+  - ../../treetracker-admin-client/deployment/local/k8s.yaml
+components:
+  - ../../components/drop-namespace

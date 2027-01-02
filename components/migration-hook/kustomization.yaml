@@ -1,0 +1,18 @@
+# The service's migration Job runs as a Helm hook, after the deploy, as Argo CD does on dev and prod.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Job
+      name: database-migration-job
+    patch: |-
+      - op: replace
+        path: /metadata/annotations
+        value:
+          helm.sh/hook: post-install,post-upgrade
+          helm.sh/hook-delete-policy: before-hook-creation
+      - op: remove
+        path: /spec/template/spec/affinity
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/name
+        value: database-connection

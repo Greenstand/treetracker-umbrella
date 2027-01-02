@@ -1,0 +1,130 @@
+environments:
+  local:
+    values:
+      - versions/dev.yaml
+  local-prod:
+    values:
+      - versions/prod.yaml
+---
+helmDefaults:
+  kubeContext: k3d-greenstand
+  wait: true
+  timeout: 600
+
+repositories:
+  - name: datawire
+    url: https://app.getambassador.io
+
+releases:
+  - name: emissary-crds
+    namespace: emissary-system
+    chart: ./wrap/emissary-crds
+    labels: { tier: platform }
+
+  - name: emissary-ingress
+    namespace: emissary
+    chart: datawire/emissary-ingress
+    version: "8.12.2"
+    labels: { tier: platform }
+    needs: [emissary-system/emissary-crds]
+    values:
+      # the k3d cluster sends localhost:8088 to node port 30080
+      - service:
+          type: NodePort
+          ports:
+            - { name: http, port: 80, targetPort: 8080, nodePort: 30080 }
+            - { name: https, port: 443, targetPort: 8443, nodePort: 30443 }
+
+  - name: emissary-listener
+    namespace: emissary
+    chart: ./wrap/emissary-listener
+    labels: { tier: platform }
+    needs: [emissary/emissary-ingress]
+
+  - name: postgres
+    namespace: data
+    chart: ./wrap/postgres
+    labels: { tier: platform }
+    values:
+      - images:
+          # db-migrate for the setup Job
+          - name: greenstand/treetracker-api
+            newTag: {{ (index .Values.services "treetracker-api").version | quote }}
+
+  - name: rabbitmq
+    namespace: rabbitmq
+    chart: ./wrap/rabbitmq
+    labels: { tier: platform }
+
+  - name: images-api
+    namespace: images-api
+    chart: ./wrap/images-api
+    labels: { tier: service }
+    values:
+      # the local overlay names the image images-api:local
+      - images:
+          - name: images-api
+            newName: greenstand/images-api
+            newTag: {{ (index .Values.services "images-api").version | quote }}
+
+  - name: treetracker-api
+    namespace: treetracker-api
+    chart: ./wrap/treetracker-api
+    labels: { tier: service }
+    values:
+      - images:
+          - name: treetracker-api
+            newName: greenstand/treetracker-api
+            newTag: {{ (index .Values.services "treetracker-api").version | quote }}
+          # the migration Job
+          - name: greenstand/treetracker-api
+            newTag: {{ (index .Values.services "treetracker-api").version | quote }}
+
+  - name: bulk-pack-transformer-v2
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-transformer-v2
+    labels: { tier: service }
+    values:
+      - images:
+          - name: bulk-pack-transformer-v2
+            newName: greenstand/bulk-pack-transformer-v2
+            newTag: {{ (index .Values.services "bulk-pack-transformer-v2").version | quote }}
+
+  - name: bulk-pack-processor
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-processor
+    labels: { tier: service }
+    values:
+      - images:
+          - name: bulk-pack-processor
+            newName: greenstand/bulk-pack-processor
+            newTag: {{ (index .Values.services "bulk-pack-processor").version | quote }}
+
+  - name: treetracker-field-data
+    namespace: field-data-api
+    chart: ./wrap/treetracker-field-data
+    labels: { tier: service }
+    values:
+      - images:
+          - name: treetracker-field-data
+            newName: greenstand/treetracker-field-data
+            newTag: {{ (index .Values.services "treetracker-field-data").version | quote }}
+          # the migration Job
+          - name: greenstand/treetracker-field-data
+            newTag: {{ (index .Values.services "treetracker-field-data").version | quote }}
+
+  - name: treetracker-admin-api
+    namespace: admin-api
+    chart: ./wrap/treetracker-admin-api
+    labels: { tier: service }
+    values:
+      - images:
+          - name: treetracker-admin-api
+            newName: greenstand/treetracker-admin-api
+            newTag: {{ (index .Values.services "treetracker-admin-api").version | quote }}
+
+  - name: treetracker-admin-client
+    namespace: admin-client
+    # no public image exists: uses treetracker-admin-client:local, built on the PC
+    chart: ./wrap/treetracker-admin-client
+    labels: { tier: service }

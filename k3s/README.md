@@ -9,14 +9,15 @@ clusters.
 ```bash
 ./k3s/prepare.sh     # ONCE per machine (macOS-specific): install tools (k3d/helm/awscli/libpq).
 ./k3s/up.sh          # portable, idempotent: bring up the whole stack. Re-run to repair/continue.
-                     #   single step: ./k3s/up.sh gateway | field_data | treetracker_api | admin_client | ...
+                     #   single step: ./k3s/up.sh cluster | platform | services | ...
 ./k3s/down.sh        # tear down: delete the k3d cluster (all pods + data).
                      #   ./k3s/down.sh --namespaces   (keep cluster, drop stack namespaces)
                      #   ./k3s/down.sh --images        (also remove built/pulled images)
 ```
 `prepare.sh` = your-machine-specific bootstrap (Homebrew installs, ClashX/Docker proxy). `up.sh` = pure
-stack setup, same for local (`ENV=local`, k3d) and cloud CI (`ENV=ci KUBE_CONTEXT=… IMAGE_REGISTRY=…`).
-The sections below document what those scripts do, step by step.
+stack setup: it creates the cluster and deploys the rest with Helmfile (see below).
+Local only for now: with `ENV=ci` the run stops at the Helmfile step. On Linux or WSL (`prepare.sh` is
+for macOS): install the tools yourself and get the 7 sub-repos first (see below).
 
 > ⚠️ **Context safety:** the kube context often reverts to the real dev cluster
 > `do-sfo2-dev-k8s-treetracker` across sessions. Before ANY `kubectl`/`apply`/`exec`, run
@@ -26,7 +27,61 @@ The sections below document what those scripts do, step by step.
 > scaffolding). See [Environment gotchas](#environment-gotchas-found-the-hard-way) for the
 > proxy/DNS cleanup that had to happen and why a network hang is *not* a proxy issue anymore.
 
+## Helmfile
+`up.sh` deploys the stack as 12 Helm releases, listed in `helmfile.yaml.gotmpl` at the repo root: 5 for
+the platform (gateway, PostgreSQL, RabbitMQ), then, once the tables exist, 7 for the services. The
+gateway comes from its public chart. The 11 others reuse the existing yaml through a small file in
+`wrap/`.
+
+**Tables and test login.** Helm creates them with hook Jobs in the cluster:
+- `database-setup`, after PostgreSQL: the baseline of `treetracker-database-nextgen`, then
+  `wrap/postgres/setup.sql` (schema `treetracker`, test login of the admin panel).
+- `database-migration-job`, after the deploy of treetracker-api and of treetracker-field-data: the
+  service's own migrations.
+
+The test login is in `wrap/postgres/admin-login.env`; `up.sh` prints it at the end.
+
+**Tools.** `up.sh` needs docker, kubectl, k3d and helm, plus `helmfile`, `kustomize` and the Helm
+plugin `helm-diff` (`prepare.sh` does not install these three). No Node and no psql on the PC.
+Tested on WSL with helmfile 1.9.0, helm 4.3.3, helm-diff 3.15.16 and kustomize 5.8.3. Not tested on
+Mac.
+
+**Sub-repos.** The stack needs 7 of them, at the commits this repo points to:
+```bash
+git submodule update --init bulk-pack-processor bulk-pack-transformer-v2 images-api \
+  treetracker-admin-api treetracker-admin-client treetracker-api treetracker-field-data
+```
+Their addresses are SSH. Without a GitHub SSH key, put
+`-c url."https://github.com/".insteadOf="git@github.com:"` right after `git`.
+
+**Versions.** One file per set holds the image versions of the 6 public services:
+```bash
+helmfile -e local apply        # versions/dev.yaml: what dev runs (up.sh uses this one)
+helmfile -e local-prod apply   # versions/prod.yaml: what prod runs
+```
+To try another version, change the number in the file and apply: only the changed releases move.
+The admin client has no public image; `up.sh` builds it from its sub-repo.
+
+**Your own code in one service** (example: admin-api):
+```bash
+TAG=dev-$(git -C treetracker-admin-api rev-parse --short HEAD)-dirty
+docker build -t greenstand/treetracker-admin-api:$TAG treetracker-admin-api
+k3d image import greenstand/treetracker-admin-api:$TAG -c greenstand
+helmfile -e local -l name=treetracker-admin-api \
+  --state-values-set services.treetracker-admin-api.version=$TAG apply
+```
+`helmfile -e local apply` puts back the version of the file.
+
+**Good to know.**
+- A cluster made by the older `up.sh` must be deleted once (`./k3s/down.sh`): its port mapping changed.
+- If a run stops, run `./k3s/up.sh` again: it continues. A failed Job is started again too. The error
+  names the Job; its log says why: `kubectl -n <namespace> logs job/<name> --all-containers`.
+- `bulk-pack-consumer` is no longer in the default run (it needs the AWS profile). It is its own step,
+  `./k3s/up.sh consumer`, not re-tested.
+
 ---
+
+> Sections 0 to 7 are the original manual runbook. `up.sh` now does sections 3 to 7 with Helmfile.
 
 ## 0. Toolchain (one-time)
 ```bash
@@ -51,7 +106,7 @@ fresh k3d cluster's kubeconfig until pinned to `127.0.0.1` (up.sh does this).
 ```bash
 k3d cluster create greenstand \
   --k3s-arg "--disable=traefik@server:*" \
-  -p "8088:80@loadbalancer" -p "8443:443@loadbalancer" --agents 0
+  -p "8088:30080@loadbalancer" -p "8443:30443@loadbalancer" --agents 0
 # after a Docker/machine restart the cluster is stopped, not gone:
 k3d cluster start greenstand
 ```
@@ -159,15 +214,15 @@ Checks: `aws s3 ls s3://treetracker-local-batch-uploads/ --recursive` ·
 - **Async session → capture 409.** field-data creates sessions asynchronously, so a capture POSTed
   right after its session 409s ("session … yet to be created") and is left `processed=f`; the
   bulk-pack-processor cron is `* * * * *` locally so retries land within the e2e `/verify` poll window.
-- **treetracker-api uses a `treetracker` schema** (not public): the migrate step does
+- **treetracker-api uses a `treetracker` schema** (not public): `wrap/postgres/setup.sql` does
   `CREATE SCHEMA treetracker; ALTER DATABASE treetracker SET search_path TO treetracker, public;`
-  then runs its db-migrate migrations.
+  before the service's Job runs its db-migrate migrations.
 
 ## API gateway (Ambassador / Emissary-ingress)
 The browser reaches everything through **one origin — `http://localhost:8088`** (the k3d loadbalancer →
 Emissary), routed by each service's **shipped `getambassador.io` Mapping** (`/api/admin/` → admin-api,
 `/images/` → images-api, `/field-data/`, `/treetracker/`, all `rewrite: /`) plus an admin-client `/`
-Mapping. `up.sh step_gateway` installs Emissary (CRDs + helm) and a `Listener` + wildcard `Host`
+Mapping. Helmfile installs Emissary (CRDs + helm) and a `Listener` + wildcard `Host`
 (`k3s/emissary.yaml`) **before** the service overlays (which now keep their Mappings). No per-service
 port-forward, no nginx reverse-proxy (admin-client nginx serves static only); single origin ⇒ no CORS.
 
@@ -179,3 +234,6 @@ treetracker-api, images-api, bulk-pack-transformer-v2, bulk-pack-processor (Cron
 **bulk-pack-consumer** (SQS→`bulk_tree_upload`, `pg@8` — replaced the old `treetracker-data-pipeline`
 consumer that hung on PG15 SCRAM), admin-api + admin-client (legacy username/password + `JWT_SECRET`,
 no Keycloak). `./k3s/up.sh` brings it all up and prints `ADMIN_URL=http://localhost:8088`.
+
+**With Helmfile:** `./k3s/up.sh` brings up all of this except `bulk-pack-consumer`. `03_capture_setup`
+has not been run again yet.
